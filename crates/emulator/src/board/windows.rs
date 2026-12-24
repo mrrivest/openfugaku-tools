@@ -981,6 +981,17 @@ impl Board {
                 if let Some(local) = local {
                     local.lend(state.mprofile[core].take().unwrap());
                 }
+                // The previous run may have stopped at an access or a return
+                // that made an exception ready. A lent controller checks at
+                // its own entry.
+                if let Some(profile) = state.mprofile[core].as_ref() {
+                    let taken = scalar(cpu, Register::Pc)
+                        .and_then(|pc| profile.lock().take_pending(cpu, pc, false));
+                    if let Err(error) = taken {
+                        failure = Some(error);
+                        continue;
+                    }
+                }
                 drop(state);
                 match self.start_window_processor(
                     core,
@@ -1120,9 +1131,11 @@ impl State {
         if let Some(profile) = self.mprofile[core].as_mut()
             && (0xe000_0000..0xe010_0000).contains(&address)
         {
-            return profile
+            let word = profile
                 .lock()
-                .access(&*cpus[core], address, size, value, tick);
+                .access(&*cpus[core], address, size, value, tick)?;
+            self.stop_for_exception(&*cpus[core], core)?;
+            return Ok(word);
         }
         if let Some(gic) = self.interrupts.as_mut()
             && let Some(result) = gic.access(core, address, size, value)
@@ -1660,14 +1673,13 @@ mod tests {
         assert!(samples.lock().unwrap().is_empty());
     }
 
+    /// One Cortex-M4 on Dynarmic in fixed windows, with its vector table at 0.
     #[cfg(feature = "dynarmic")]
-    #[test]
-    fn fixed_window_services_nvic_on_its_owning_processor() {
+    fn mprofile_window_board(bus: Bus) -> Board {
         use factory::{Graph, MemoryMap, Options, Peripheral, Processor, Ram};
         use fujimod_catalog_configuration::RunCpuBackend;
-        use fujimod_emulator_cpu::arm::Register as Arm;
 
-        let mut board = Graph {
+        Graph {
             processors: vec![Processor {
                 model: Model::CortexM4,
                 cpu_backend: RunCpuBackend::Dynarmic,
@@ -1706,10 +1718,18 @@ mod tests {
             Options::new(RunEngine::Unicorn)
                 .with_parallel_windows(100)
                 .unwrap(),
-            Bus::new(bus::Mode::Strict),
+            bus,
             None,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[cfg(feature = "dynarmic")]
+    #[test]
+    fn fixed_window_services_nvic_on_its_owning_processor() {
+        use fujimod_emulator_cpu::arm::Register as Arm;
+
+        let mut board = mprofile_window_board(Bus::new(bus::Mode::Strict));
         board
             .write_physical(0, &[0x00, 0x20, 0, 0, 0x01, 0x01, 0, 0])
             .unwrap();
@@ -1782,5 +1802,81 @@ mod tests {
             before,
             "interrupt stacking ran on the owner"
         );
+    }
+
+    /// A bus with a clock gate keeps its devices, so the Cortex-M4's system
+    /// registers are served by the board. A PendSV requested there is taken
+    /// before the next instruction, as on the processor's own thread. The
+    /// sequence is the one an RTOS suspends a thread with: it opens PRIMASK
+    /// for one instruction and relies on the switch having happened after it.
+    #[cfg(feature = "dynarmic")]
+    #[test]
+    fn fixed_window_takes_an_exception_requested_through_the_board() {
+        use fujimod_emulator_cpu::arm::Register as Arm;
+        use fujimod_emulator_devices::graph::{ClockGate, DeviceGraph, Mapping};
+
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let mut graph = DeviceGraph::new();
+        let target = graph
+            .register(
+                PORT,
+                4096,
+                Box::new(Probe(samples.clone(), std::thread::current().id())),
+            )
+            .unwrap();
+        graph
+            .gate_mmio(
+                target,
+                ClockGate {
+                    block: "test port".into(),
+                    mapping: Mapping {
+                        base: PORT,
+                        size: 4096,
+                    },
+                    stall: true,
+                },
+            )
+            .unwrap();
+        let bus = Bus::from_graph_one_bus(bus::Mode::Strict, graph).unwrap();
+        let mut board = mprofile_window_board(bus);
+        let halfwords =
+            |code: &[u16]| -> Vec<u8> { code.iter().flat_map(|half| half.to_le_bytes()).collect() };
+        board
+            .write_physical(0, &[0x00, 0x20, 0, 0, 0x01, 0x01, 0, 0])
+            .unwrap();
+        board
+            .write_physical(14 * 4, &0x211u32.to_le_bytes())
+            .unwrap();
+        // ldr r3, =0x240; movs r2, #0x55; str r2, [r3]; bx lr
+        let handler = [0x4b01, 0x2255, 0x601a, 0x4770, 0x0240, 0x0000];
+        board.write_physical(0x210, &halfwords(&handler)).unwrap();
+        let code = [
+            0x4807, // ldr r0, =ICSR
+            0x2101, // movs r1, #1
+            0x0709, // lsls r1, r1, #28
+            0x6001, // str r1, [r0], request PendSV
+            0xf3ef, 0x8305, // mrs r3, ipsr
+            0xf3ef, 0x8310, // mrs r3, primask
+            0xb662, // cpsie i
+            0xf383, 0x8810, // msr primask, r3
+            0x4803, // ldr r0, =0x240
+            0x6805, // ldr r5, [r0], must see the handler's write
+            0xbf30, // wfi
+            0xe7fd, // b back to wfi
+            0xbf00, // nop
+            0xed04, 0xe000, // ICSR
+            0x0240, 0x0000, // handler's marker
+        ];
+        board.write_physical(0x100, &halfwords(&code)).unwrap();
+        board
+            .set_execution_policy(ExecutionPolicy::Interactive)
+            .unwrap();
+        board.run_until(200, 8).unwrap();
+        assert_eq!(*board.mmio_callback_counts.borrow(), [1]);
+        assert_eq!(
+            board.read_register(0, Register::Arm32(Arm::R(5))).unwrap(),
+            0x55
+        );
+        assert!(board.state.borrow().waiting[0]);
     }
 }

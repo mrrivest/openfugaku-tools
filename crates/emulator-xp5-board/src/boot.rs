@@ -2984,16 +2984,28 @@ pub fn companion_backend(configured: Option<RunCpuBackend>) -> RunCpuBackend {
 /// (`factory::dynarmic_a64_available`), or as
 /// `FUJIMOD_XP5_DYNARMIC_A64` (1 or 0) says. Dynarmic A64 runs guest EL0 and
 /// EL1 only, as the Hypervisor engine does.
-pub fn dynarmic_a64_selected(engine: RunEngine) -> bool {
-    match std::env::var("FUJIMOD_XP5_DYNARMIC_A64").as_deref() {
-        Ok("1") => true,
-        Ok("0") => false,
-        _ => {
-            cfg!(target_os = "linux")
-                && engine != RunEngine::Hypervisor
-                && factory::dynarmic_a64_available()
-        }
-    }
+///
+/// A board with clock gates (`clock_gated`) keeps its devices to itself in a
+/// window (`Bus::try_lend_worker_devices`), so a device interrupt reaches the
+/// M4 only when the window ends. Its firmware can queue a second SPI message
+/// in that time, so the default leaves such a board in order on Unicorn.
+pub fn dynarmic_a64_selected(engine: RunEngine, clock_gated: bool) -> bool {
+    let asked = match std::env::var("FUJIMOD_XP5_DYNARMIC_A64").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    };
+    dynarmic_a64_choice(asked, engine, clock_gated)
+}
+
+/// `dynarmic_a64_selected` for an explicit choice (`asked`), or the default.
+fn dynarmic_a64_choice(asked: Option<bool>, engine: RunEngine, clock_gated: bool) -> bool {
+    asked.unwrap_or_else(|| {
+        cfg!(target_os = "linux")
+            && engine != RunEngine::Hypervisor
+            && !clock_gated
+            && factory::dynarmic_a64_available()
+    })
 }
 
 /// Whether an XP5 board runs in fixed scheduler windows: in strict interactive
@@ -3027,9 +3039,11 @@ pub fn a53_el1_only(
     mode: Mode,
     policy: fujimod_emulator_cpu::ExecutionPolicy,
     supported: bool,
+    clock_gated: bool,
 ) -> bool {
     engine == RunEngine::Hypervisor
-        || (dynarmic_a64_selected(engine) && fixed_windows(false, true, mode, policy, supported))
+        || (dynarmic_a64_selected(engine, clock_gated)
+            && fixed_windows(false, true, mode, policy, supported))
 }
 
 /// Open a caller-described XP5 board using FujiMod's standard bus, CPU factory
@@ -3043,7 +3057,11 @@ pub fn open(
     let hvf = options.engine == RunEngine::Hypervisor;
     // A handover source keeps its A53 cores off Dynarmic A64; its M4 still
     // follows `companion_backend`.
-    let a64 = options.windows_as.is_none() && dynarmic_a64_selected(options.engine);
+    let clock_gated = options
+        .windows
+        .iter()
+        .any(|window| window.options.contains_key("clock_block"));
+    let a64 = options.windows_as.is_none() && dynarmic_a64_selected(options.engine, clock_gated);
     let supported = options.processors.supports_parallel_windows();
     let windows_for =
         |hvf: bool, a64: bool| fixed_windows(hvf, a64, options.mode, policy, supported);
@@ -3055,7 +3073,7 @@ pub fn open(
     let device_domains = !options.windows_as.map_or(parallel_windows, |engine| {
         windows_for(
             engine == RunEngine::Hypervisor,
-            dynarmic_a64_selected(engine),
+            dynarmic_a64_selected(engine, clock_gated),
         )
     });
     if parallel_windows {
@@ -3228,7 +3246,8 @@ mod domain_selection_tests {
                 RunEngine::Hypervisor,
                 Mode::Strict,
                 Exact,
-                supported
+                supported,
+                false
             ));
         }
         // Unicorn leaves the A53 cores to Dynarmic A64 only in strict
@@ -3237,24 +3256,42 @@ mod domain_selection_tests {
             RunEngine::Unicorn,
             Mode::Strict,
             Exact,
-            true
+            true,
+            false
         ));
         assert!(!super::a53_el1_only(
             RunEngine::Unicorn,
             Mode::Discovery,
             Interactive,
-            true
+            true,
+            false
         ));
         assert!(!super::a53_el1_only(
             RunEngine::Unicorn,
             Mode::Strict,
             Interactive,
+            false,
             false
         ));
-        assert_eq!(
-            super::a53_el1_only(RunEngine::Unicorn, Mode::Strict, Interactive, true),
-            super::dynarmic_a64_selected(RunEngine::Unicorn)
-        );
+        for clock_gated in [false, true] {
+            assert_eq!(
+                super::a53_el1_only(
+                    RunEngine::Unicorn,
+                    Mode::Strict,
+                    Interactive,
+                    true,
+                    clock_gated
+                ),
+                super::dynarmic_a64_selected(RunEngine::Unicorn, clock_gated)
+            );
+        }
+        // Clock gates keep a board in order unless A64 is asked for.
+        let choice = super::dynarmic_a64_choice;
+        assert!(!choice(None, RunEngine::Unicorn, true));
+        for clock_gated in [false, true] {
+            assert!(choice(Some(true), RunEngine::Unicorn, clock_gated));
+            assert!(!choice(Some(false), RunEngine::Unicorn, clock_gated));
+        }
     }
 
     #[test]

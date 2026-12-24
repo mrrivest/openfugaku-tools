@@ -2990,16 +2990,22 @@ pub fn companion_backend(configured: Option<RunCpuBackend>) -> RunCpuBackend {
 /// M4 only when the window ends. Its firmware can queue a second SPI message
 /// in that time, so the default leaves such a board in order on Unicorn.
 pub fn dynarmic_a64_selected(engine: RunEngine, clock_gated: bool) -> bool {
-    match std::env::var("FUJIMOD_XP5_DYNARMIC_A64").as_deref() {
-        Ok("1") => true,
-        Ok("0") => false,
-        _ => {
-            cfg!(target_os = "linux")
-                && engine != RunEngine::Hypervisor
-                && !clock_gated
-                && factory::dynarmic_a64_available()
-        }
-    }
+    let asked = match std::env::var("FUJIMOD_XP5_DYNARMIC_A64").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    };
+    dynarmic_a64_choice(asked, engine, clock_gated)
+}
+
+/// `dynarmic_a64_selected` for an explicit choice (`asked`), or the default.
+fn dynarmic_a64_choice(asked: Option<bool>, engine: RunEngine, clock_gated: bool) -> bool {
+    asked.unwrap_or_else(|| {
+        cfg!(target_os = "linux")
+            && engine != RunEngine::Hypervisor
+            && !clock_gated
+            && factory::dynarmic_a64_available()
+    })
 }
 
 /// Whether an XP5 board runs in fixed scheduler windows: in strict interactive
@@ -3279,9 +3285,12 @@ mod domain_selection_tests {
                 super::dynarmic_a64_selected(RunEngine::Unicorn, clock_gated)
             );
         }
-        // Clock gates keep a board in order unless the variable asks for A64.
-        if std::env::var_os("FUJIMOD_XP5_DYNARMIC_A64").is_none() {
-            assert!(!super::dynarmic_a64_selected(RunEngine::Unicorn, true));
+        // Clock gates keep a board in order unless A64 is asked for.
+        let choice = super::dynarmic_a64_choice;
+        assert!(!choice(None, RunEngine::Unicorn, true));
+        for clock_gated in [false, true] {
+            assert!(choice(Some(true), RunEngine::Unicorn, clock_gated));
+            assert!(!choice(Some(false), RunEngine::Unicorn, clock_gated));
         }
     }
 

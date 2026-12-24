@@ -445,14 +445,24 @@ mod tests {
             .override_cpu_backend(RunCpuBackend::Unicorn)
             .unwrap();
         assert!(!needed(&configuration, Mode::Strict, interactive).unwrap());
-        // A body with clock gates stays on Unicorn from its start.
+        // A body with clock gates hands over only when A64 is asked for.
         let mut gated = ResolvedConfiguration::bundled("xh2s-730").unwrap();
         gated.override_engine(RunEngine::Unicorn).unwrap();
         assert!(clock_gated(&gated));
         assert_eq!(gated.start, RunStart::Setup);
-        if std::env::var_os("FUJIMOD_XP5_DYNARMIC_A64").is_none() {
-            assert!(!needed(&gated, Mode::Strict, interactive).unwrap());
-        }
+        let supported = fujimod_emulator_board_graph::supports_parallel_windows(
+            &gated.reference,
+            crate::cpu_backend(&gated),
+        )
+        .unwrap();
+        assert_eq!(
+            needed(&gated, Mode::Strict, interactive).unwrap(),
+            supported
+                && fujimod_emulator_xp5_board::boot::dynarmic_a64_selected(
+                    RunEngine::Unicorn,
+                    true
+                )
+        );
         // The loader start enters the operating system at EL1 and needs none.
         let mut loader = ResolvedConfiguration::bundled("xh2-533").unwrap();
         loader.override_engine(RunEngine::Hypervisor).unwrap();

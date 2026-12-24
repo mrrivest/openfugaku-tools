@@ -1360,6 +1360,34 @@ mod tests {
     }
 
     #[test]
+    fn a_bus_view_holds_on_the_worker_and_for_board_events() {
+        use fujimod_emulator_devices::{BusView, graph::DeviceGraph};
+
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let mut graph = DeviceGraph::new();
+        let probe = graph
+            .register(
+                PORT,
+                4096,
+                Box::new(Probe(samples.clone(), std::thread::current().id())),
+            )
+            .unwrap();
+        graph
+            .assign_bus_view(probe, BusView::new(0x5000, 0x1000, 0x6000).unwrap())
+            .unwrap();
+        let bus = Bus::from_graph_one_bus(bus::Mode::Strict, graph).unwrap();
+        let mut board = fixed_window_board(bus);
+        board.run_until(100, 8).unwrap();
+        // The worker's store wrote through the view and both board events read it back there.
+        assert_eq!(samples.lock().unwrap().len(), 5);
+        for (address, expected) in [(0x5000, 0), (0x6000, 7)] {
+            let mut byte = [0xff];
+            board.read_physical(address, &mut byte).unwrap();
+            assert_eq!(byte, [expected]);
+        }
+    }
+
+    #[test]
     fn fixed_window_uses_accessor_time_and_drains_events_in_time_order() {
         let samples = Arc::new(Mutex::new(Vec::new()));
         let mut bus = Bus::new(bus::Mode::Strict);

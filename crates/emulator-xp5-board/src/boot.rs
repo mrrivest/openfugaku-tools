@@ -22,6 +22,7 @@ use fujimod_emulator::board::{
 };
 use fujimod_emulator_cpu::{Register, arm64};
 use fujimod_emulator_devices::{
+    BusView,
     gic::SecurityStates,
     graph::{DeviceGraph, DeviceWindow},
     parts::gpio::Feedback,
@@ -526,6 +527,58 @@ impl RunMemory {
     pub fn in_ram(&self, base: u64, size: u64) -> bool {
         Self::within(&self.ram, base, size)
     }
+}
+
+/// Give the imaging blocks RAM of their own at `base..base + size`, where the other bus masters
+/// and the processors keep what the board has there. The RAM lies above all other memory, no
+/// processor maps it, and the returned view leads to it.
+///
+/// What the hardware has at such addresses is not proven; only a read on a camera could show it.
+/// This models what a firmware's own buffer records require of the imaging blocks, nothing more.
+pub fn add_imaging_ram(
+    graph: &mut factory::Graph,
+    memory: &RunMemory,
+    base: u64,
+    size: u64,
+) -> Result<BusView, String> {
+    const ALIGNMENT: u64 = 0x1000_0000;
+    let end = base
+        .checked_add(size)
+        .filter(|_| size != 0 && base % 0x1000 == 0 && size % 0x1000 == 0)
+        .ok_or_else(|| format!("invalid imaging RAM {base:#x}+{size:#x}"))?;
+    // DRAM is one memory for every bus master.
+    if memory
+        .dram()
+        .iter()
+        .any(|&(start, stop)| start < end && base < stop)
+    {
+        return Err(format!("imaging RAM {base:#x}..{end:#x} overlaps DRAM"));
+    }
+    let backing = graph
+        .ram
+        .iter()
+        .map(|ram| ram.base.saturating_add(ram.size as u64))
+        .chain(
+            graph
+                .dma_mappings
+                .iter()
+                .map(|map| map.address.saturating_add(map.size as u64)),
+        )
+        .fold(end, u64::max)
+        .checked_next_multiple_of(ALIGNMENT)
+        .ok_or("no bus address is left for imaging RAM")?;
+    let view = BusView::new(base, size, backing)?;
+    let size = usize::try_from(size).map_err(|_| "imaging RAM exceeds host address space")?;
+    graph.ram.push(factory::Ram {
+        base: backing,
+        size,
+    });
+    graph
+        .dma_mappings
+        .push(fujimod_emulator::board::memory::BusMapping::ram(
+            backing, size,
+        ));
+    Ok(view)
 }
 
 /// The run's XP5 device windows, given the RAM the run declares.
@@ -2745,11 +2798,12 @@ pub fn assemble_devices(
     resources: xp5_board::Resources,
     mode: Mode,
 ) -> Result<DeviceAssembly, String> {
-    assemble_devices_with_domains(windows, dials, resources, mode, true)
+    assemble_devices_with_domains(windows, None, dials, resources, mode, true)
 }
 
 fn assemble_devices_with_domains(
     windows: Vec<DeviceWindow>,
+    imaging_view: Option<BusView>,
     dials: Dials,
     mut resources: xp5_board::Resources,
     mode: Mode,
@@ -2770,6 +2824,9 @@ fn assemble_devices_with_domains(
     xp5_board::register_all(&mut graph, &windows, &mut resources, &mut unknown)?;
     if domains {
         assign_window_domains(&mut graph, &windows)?;
+    }
+    if let Some(view) = imaging_view {
+        xp5_board::imaging::assign_bus_view(&mut graph, &windows, view)?;
     }
     xp5_board::sd::require_hosts(&resources.sd)?;
     if !resources.displays.is_empty() {
@@ -2917,6 +2974,8 @@ pub struct OpenOptions {
     pub mode: Mode,
     pub processors: factory::Graph,
     pub windows: Vec<DeviceWindow>,
+    /// The imaging blocks' own view of the bus ([`add_imaging_ram`]).
+    pub imaging_view: Option<BusView>,
     /// The encoders of the body's quadrature command dials.
     pub dials: Dials,
     pub resources: xp5_board::Resources,
@@ -3114,6 +3173,7 @@ pub fn open(
         .zip(options.resources.power.as_ref().map(|rail| rail.supply()));
     let assembly = assemble_devices_with_domains(
         options.windows,
+        options.imaging_view,
         options.dials,
         options.resources,
         options.mode,
@@ -3183,6 +3243,160 @@ pub fn open(
         session.resources.register_power_supply(name, supply)?;
     }
     Ok((session, inputs))
+}
+
+#[cfg(test)]
+mod imaging_ram_tests {
+    use super::{RunMemory, RunRam, add_imaging_ram};
+    use fujimod_catalog_configuration::RunEngine;
+    use fujimod_emulator::board::bus::{Bus, Mode};
+    use fujimod_emulator::board::{factory, memory::BusMapping};
+    use fujimod_emulator_cpu::timeline::Ratio;
+    use fujimod_emulator_devices::{Cx, Device, graph::DeviceGraph};
+
+    const DRAM: u64 = 0x10000;
+    const FLASH: u64 = 0xf777_c000;
+    const COMPANION_SRAM: u64 = 0xfa20_0000;
+    const SECOND_BUFFER: u64 = 0xfbbb_e000;
+
+    struct Master;
+    impl Device for Master {
+        fn name(&self) -> &'static str {
+            "test-bus-master"
+        }
+        fn read(&mut self, _: &mut Cx<'_>, _: u64, _: u8) -> u64 {
+            0
+        }
+        fn write(&mut self, _: &mut Cx<'_>, _: u64, _: u8, _: u64) {}
+    }
+
+    fn memory() -> RunMemory {
+        RunMemory::new([RunRam {
+            base: DRAM,
+            size: 0x4000,
+            dram: true,
+        }])
+        .unwrap()
+    }
+
+    /// DRAM, a page of the read-only flash copy and a page of the companion SRAM.
+    fn processors() -> factory::Graph {
+        let bases = [DRAM, FLASH, COMPANION_SRAM];
+        factory::Graph {
+            processors: vec![factory::Processor {
+                cpu_backend: Default::default(),
+                model: fujimod_emulator_cpu::Model::ArmV8A,
+                registers: vec![],
+                released: true,
+                parked_until_sgi: false,
+                mprofile: None,
+                rprofile: None,
+            }],
+            ram: bases
+                .iter()
+                .map(|&base| factory::Ram { base, size: 0x4000 })
+                .collect(),
+            dma_mappings: bases
+                .iter()
+                .map(|&base| BusMapping {
+                    permissions: if base == FLASH { 1 } else { 3 },
+                    ..BusMapping::ram(base, 0x4000)
+                })
+                .collect(),
+            decoders: vec![],
+            mappings: bases
+                .iter()
+                .map(|&base| factory::MemoryMap {
+                    core: 0,
+                    address: base,
+                    physical: base,
+                    size: 0x4000,
+                    permissions: 5,
+                })
+                .collect(),
+            peripherals: vec![],
+            instructions_per_tick: Ratio::new(1, 1).unwrap(),
+        }
+    }
+
+    #[test]
+    fn only_a_master_with_the_view_reaches_the_imaging_ram() {
+        let mut processors = processors();
+        let view = add_imaging_ram(&mut processors, &memory(), 0xf000_0000, 0x1000_0000).unwrap();
+        processors.validate().unwrap();
+        let mut graph = DeviceGraph::new();
+        let imaging = graph.attach(Box::new(Master));
+        let other = graph.attach(Box::new(Master));
+        graph.assign_bus_view(imaging, view).unwrap();
+        let mut board = processors
+            .build(
+                factory::Options::new(RunEngine::Unicorn)
+                    .with_translation_cache_size_bytes(1 << 20),
+                Bus::from_graph_one_bus(Mode::Strict, graph).unwrap(),
+                None,
+            )
+            .unwrap();
+        for base in [FLASH, COMPANION_SRAM] {
+            board.write_physical(base, &[0x11; 4]).unwrap();
+        }
+        let buffers = [FLASH, COMPANION_SRAM, SECOND_BUFFER];
+        board
+            .device_input::<Master, _>(imaging, |_, cx| {
+                for (value, &address) in (1u8..).zip(&buffers) {
+                    cx.ram_write(address, &[value; 4])?;
+                    assert_eq!(cx.ram_bytes(address, 4)?, [value; 4]);
+                }
+                cx.ram_write(DRAM, &[9; 4])
+            })
+            .unwrap();
+        board
+            .device_input::<Master, _>(other, |_, cx| {
+                // Flash copy and companion SRAM are untouched, flash stays read-only and
+                // nothing lies at the second buffer.
+                assert_eq!(cx.ram_bytes(FLASH, 4)?, [0x11; 4]);
+                assert_eq!(cx.ram_bytes(COMPANION_SRAM, 4)?, [0x11; 4]);
+                assert!(cx.ram_write(FLASH, &[0; 4]).is_err());
+                assert!(cx.ram_bytes(SECOND_BUFFER, 4).is_err());
+                // DRAM is the same memory for both.
+                assert_eq!(cx.ram_bytes(DRAM, 4)?, [9; 4]);
+                cx.ram_write(COMPANION_SRAM, &[0x22; 4])
+            })
+            .unwrap();
+        let mut seen = [0; 4];
+        for (address, expected) in [(FLASH, 0x11), (COMPANION_SRAM, 0x22)] {
+            board.read_memory(0, address, &mut seen).unwrap();
+            assert_eq!(seen, [expected; 4]);
+        }
+        board
+            .device_input::<Master, _>(imaging, |_, cx| {
+                assert_eq!(cx.ram_bytes(COMPANION_SRAM, 4)?, [2; 4]);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn imaging_ram_lies_above_all_other_memory_and_never_over_dram() {
+        let mut graph = processors();
+        graph.ram.push(factory::Ram {
+            base: 0x1_0000_0000,
+            size: 0x5000,
+        });
+        let view = add_imaging_ram(&mut graph, &memory(), 0xf000_0000, 0x1000_0000).unwrap();
+        assert_eq!(view.translate(FLASH, 4), Ok(0x1_1777_c000));
+        let ram = graph.ram.last().unwrap();
+        assert_eq!((ram.base, ram.size), (0x1_1000_0000, 0x1000_0000));
+        assert!(graph.mappings.iter().all(|map| map.physical < ram.base));
+        for (base, size) in [
+            (0, 0x20000),
+            (0xf000_0000, 0),
+            (0xf000_0800, 0x1000),
+            (0xf000_0000, 0x800),
+            (u64::MAX - 0xfff, 0x1000),
+        ] {
+            assert!(add_imaging_ram(&mut processors(), &memory(), base, size).is_err());
+        }
+    }
 }
 
 #[cfg(test)]

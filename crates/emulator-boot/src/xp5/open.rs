@@ -1447,6 +1447,10 @@ pub(crate) fn open_from(
             ..board::memory::BusMapping::ram(FLASH_APERTURE_BASE, size)
         });
     }
+    let imaging_view = state
+        .imaging_ram
+        .map(|ram| xp5_boot::add_imaging_ram(&mut execution, &memory, ram.base, ram.size))
+        .transpose()?;
     let storage = resources.storage.clone();
     // This is the maximum size of one host transfer. Combined guest
     // regions may exceed the host address space on a paged wasm32 board.
@@ -1516,6 +1520,7 @@ pub(crate) fn open_from(
         mode,
         processors: execution,
         windows,
+        imaging_view,
         dials,
         resources,
         engine: run.engine,

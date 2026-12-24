@@ -544,7 +544,7 @@ pub fn add_imaging_ram(
     const ALIGNMENT: u64 = 0x1000_0000;
     let end = base
         .checked_add(size)
-        .filter(|_| size != 0 && base % 0x1000 == 0 && size % 0x1000 == 0)
+        .filter(|_| size != 0 && base.is_multiple_of(0x1000) && size.is_multiple_of(0x1000))
         .ok_or_else(|| format!("invalid imaging RAM {base:#x}+{size:#x}"))?;
     // DRAM is one memory for every bus master.
     if memory

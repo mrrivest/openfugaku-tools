@@ -525,17 +525,38 @@ fn scale_two() -> ResolutionParams {
 fn xtrans20_bench() {
     let b = burst();
     let pictures = bench(&b, &scale_two(), "synthetic-xtrans20");
-    // Sanity only; the thresholds on the gains are set with the merger's
-    // final options.
     for p in &pictures {
         assert!(p.values().iter().all(|v| v.is_finite()));
     }
-    let [one, _, all] = &pictures;
+    // Thresholds for the default options, each with a margin below what this
+    // bench measured when they were set: MTF50 +5.4% against Markesteijn,
+    // detail error a third of Markesteijn's, noise 4.3 times lower than one
+    // frame, false line 0.29% against 2.0%.
+    let [one, mk, all] = &pictures;
     assert!(
-        all.noise < one.noise,
+        all.mtf50 > 1.02 * mk.mtf50.max(one.mtf50),
+        "merge MTF50 {} vs Markesteijn {} and one frame {}",
+        all.mtf50,
+        mk.mtf50,
+        one.mtf50
+    );
+    assert!(
+        all.detail_error < 0.5 * mk.detail_error,
+        "merge detail error {} vs Markesteijn {}",
+        all.detail_error,
+        mk.detail_error
+    );
+    assert!(
+        all.noise < one.noise / 3.0,
         "merge noise {} vs one frame {}",
         all.noise,
         one.noise
+    );
+    assert!(
+        all.false_line < 0.3 * one.false_line,
+        "merge false line {}% vs one frame {}%",
+        all.false_line,
+        one.false_line
     );
     assert!(
         b.position_error.0 < 0.1,

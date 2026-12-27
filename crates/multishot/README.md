@@ -82,13 +82,14 @@ are refused.
 4. **Output** (`dng.rs`, `preview.rs`): a three-sample LinearRaw DNG, 16
    bits per sample, written one strip per merge strip after a header that
    already holds every strip offset; plus an sRGB PNG preview. The DNG uses
-   the as-shot neutral and an sRGB-primaries color matrix (no calibrated
-   X-H2S matrix yet), so color is approximate; resolution and noise are
-   measured on the linear data. `DngOptions` adds what other merges need and
-   this one does not write: lossless JPEG tiles (`ljpeg.rs`; every tile is
-   decoded and compared before it is written), EXIF, GPS and other tags,
-   opcodes, a baseline exposure, and a file that has its name only once it is
-   complete (`unfinished.rs`). `dng_reader.rs` reads these DNGs again, and
+   the as-shot neutral and, for the X-H2S, LibRaw's calibrated color matrix
+   (D65, `color.rs`); another model keeps the sRGB-primaries matrix and its
+   color is approximate. Resolution and noise are measured on the linear
+   data. `DngOptions` adds what other merges need and this one does not
+   write: lossless JPEG tiles (`ljpeg.rs`; every tile is decoded and compared
+   before it is written), EXIF, GPS and other tags, opcodes, a baseline
+   exposure, and a file that has its name only once it is complete
+   (`unfinished.rs`). `dng_reader.rs` reads these DNGs again, and
    `DngWriter::create_like` writes one with the tags of another.
 5. **Measurement** (`measure.rs`, `demosaic.rs`, `markesteijn.rs`): ISO
    12233 slanted-edge MTF and flat-patch noise of the merge, of the
@@ -513,7 +514,8 @@ the decoded planes must agree with the camera's own JPEGs.
   softness. On the real stopped-down burst the merge is 3% to 9% softer
   than Markesteijn's demosaic of the best frame, and neither local
   alignment nor sharpness weighting closes that gap.
-- The DNG color matrix is a placeholder.
+- The DNG color matrix is calibrated for the X-H2S only (LibRaw's table, not
+  measured on one camera); other models keep the sRGB-primaries placeholder.
 - Local alignment is optional and translation-only per tile; robustness
   still compares frames through their global transforms.
 - Coverage and inlier gates are caller policy; shallow depth-of-field bursts

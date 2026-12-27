@@ -3,8 +3,9 @@
 use fujimod_multishot::align::{
     AlignParams, Alignment, Pyramid, align_with_priors, register, sharpest, shortest_exposure,
 };
+use fujimod_multishot::color::CameraColor;
 use fujimod_multishot::demosaic::{self, Demosaic};
-use fujimod_multishot::dng::{DngInfo, DngWriter, XYZ_TO_SRGB};
+use fujimod_multishot::dng::{DngInfo, DngWriter};
 use fujimod_multishot::fit::Affine;
 use fujimod_multishot::local::{LocalParams, residual_fields};
 use fujimod_multishot::measure::{crop, edge_raggedness, luma, patch_noise, slanted_edge};
@@ -14,7 +15,7 @@ use fujimod_multishot::merge::{
 };
 use fujimod_multishot::pixelshift::{ShiftPlan, predicted_alignment, report as shift_report};
 use fujimod_multishot::plane::read_block_planes;
-use fujimod_multishot::preview::{PreviewSink, auto_gain, write_png};
+use fujimod_multishot::preview::{PreviewColor, PreviewSink, auto_gain, write_png};
 use fujimod_multishot::raf::Raf;
 use fujimod_multishot::source::FrameSource;
 use serde_json::json;
@@ -205,6 +206,15 @@ fn info(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// The model's color calibration; says so when there is none.
+fn camera_color(model: &str) -> CameraColor {
+    let color = CameraColor::for_model(model);
+    if !color.calibrated {
+        println!("no calibrated matrix for {model}; colors are approximate");
+    }
+    color
+}
+
 fn look(args: &Args) -> Result<(), String> {
     if args
         .files
@@ -216,8 +226,15 @@ fn look(args: &Args) -> Result<(), String> {
         let plane =
             fujimod_multishot::jpeg::block_luma(&args.files[0]).map_err(|e| e.to_string())?;
         let rgb: Vec<f32> = plane.data.iter().flat_map(|&v| [v, v, v]).collect();
-        write_png(&out, &rgb, plane.width, plane.height, [1.0; 3], 1.0)
-            .map_err(|e| e.to_string())?;
+        write_png(
+            &out,
+            &rgb,
+            plane.width,
+            plane.height,
+            &PreviewColor::identity(),
+            1.0,
+        )
+        .map_err(|e| e.to_string())?;
         println!("wrote {} (1 pixel = 3x3 JPEG pixels)", out.display());
         return Ok(());
     }
@@ -225,11 +242,19 @@ fn look(args: &Args) -> Result<(), String> {
     let raf = &rafs[0];
     let out = args.out()?;
     let wb = raf.calibration().wb;
+    let color = PreviewColor::new(wb, &camera_color(&raf.model));
     if let Some(region) = args.region("region")? {
         let grid = OutputGrid::new(region, 1.0);
         let rgb = demosaic::baseline(raf, &grid, Demosaic::Gaussian).map_err(|e| e.to_string())?;
-        write_png(&out, &rgb, grid.width, grid.height, wb, auto_gain(&rgb, wb))
-            .map_err(|e| e.to_string())?;
+        write_png(
+            &out,
+            &rgb,
+            grid.width,
+            grid.height,
+            &color,
+            auto_gain(&rgb, wb),
+        )
+        .map_err(|e| e.to_string())?;
     } else {
         let planes = read_block_planes(raf, true).map_err(|e| e.to_string())?;
         let rgb: Vec<f32> = planes
@@ -242,7 +267,7 @@ fn look(args: &Args) -> Result<(), String> {
             &rgb,
             planes.grid.width,
             planes.grid.height,
-            wb,
+            &color,
             auto_gain(&rgb, wb),
         )
         .map_err(|e| e.to_string())?;
@@ -417,11 +442,12 @@ fn merge_cmd(args: &Args) -> Result<(), String> {
     });
     let grid = OutputGrid::new(region, params.scale);
     let wb = reference.calibration().wb;
+    let camera = camera_color(&reference.model);
     let info = DngInfo {
         make: "FUJIFILM".into(),
         model: reference.model.clone(),
         wb,
-        color_matrix: XYZ_TO_SRGB,
+        color_matrix: camera.xyz_to_camera,
     };
     let mut dng = DngWriter::create(
         out.join("merged.dng"),
@@ -442,7 +468,7 @@ fn merge_cmd(args: &Args) -> Result<(), String> {
     };
     dng.finish().map_err(|e| e.to_string())?;
     preview
-        .finish(out.join("preview.png"), wb)
+        .finish(out.join("preview.png"), &PreviewColor::new(wb, &camera))
         .map_err(|e| e.to_string())?;
     std::fs::write(
         out.join("report.json"),
@@ -544,6 +570,7 @@ fn measure_cmd(args: &Args) -> Result<(), String> {
     let alignment = get_alignment(args, &frames, &out, None)?;
     let params = resolution_params(args)?;
     let wb = rafs[alignment.reference].calibration().wb;
+    let color = PreviewColor::new(wb, &camera_color(&rafs[alignment.reference].model));
     let edge = args.region("edge")?.ok_or("--edge X,Y,W,H is required")?;
     let mut results = serde_json::Map::new();
     let (grid, variants, report) = run_variants(&frames, &alignment, &params, edge)?;
@@ -565,7 +592,7 @@ fn measure_cmd(args: &Args) -> Result<(), String> {
             &v.rgb,
             grid.width,
             grid.height,
-            wb,
+            &color,
             gain,
         )
         .map_err(|e| e.to_string())?;

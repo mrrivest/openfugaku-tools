@@ -182,6 +182,20 @@ falls back from the dense to the adaptive kernel. The Markesteijn and simple
 demosaics stay unsharpened, so a sharpened merge that measures better than
 Markesteijn is not evidence of more detail; compare those with `--sharpen 0`.
 
+For a tripod sequence shot with sensor shift, use `--prior fixed
+--frame-sharpness 8 --home-weight auto`. On five real X-H2S sequences (20
+X-Trans positions, and 31 frames that return home between 15 positions; a
+monitor chart, f/1.8) this merge is as sharp as the average frame of its
+sequence (-1.4% to +1.4% MTF50 at 20 edges, against -3.0% to -1.0% with the
+defaults), 4.9 times less noisy than one frame and 29% less ragged than
+Markesteijn's demosaic. It is not as sharp as the sharpest frame: in four of
+the five sequences the reference is 4% sharper than the other frames. The
+chart's own pixel grid, at 0.715 cycles per site, shows what the shift adds:
+one frame holds it as a false pattern at 0.285 (9% of the brightness), the
+merge removes six sevenths of that and shows the true line near edges (3%);
+`--kernel dense` shows it in flat areas as well (2.7% against 0.2%) and leaves
+noise about 2 times lower than one frame's instead of 5.
+
 ## Measured results
 
 ### Synthetic bursts (`tests/synthetic.rs`, `cargo test --release`)

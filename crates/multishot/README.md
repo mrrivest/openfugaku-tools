@@ -130,7 +130,7 @@ plus the clipped fraction of a bright region. `align-jpeg` registers camera JPEG
 the same matcher, fit and refinement when no RAW exists. `synth` writes
 uncompressed RAFs of the synthetic chart for end-to-end checks.
 
-Four options of `merge`, `measure` and `measure-hdr` are meant for pixel-shift
+Six options of `merge`, `measure` and `measure-hdr` are meant for pixel-shift
 sequences. All are off by default; the merge is then unchanged.
 
 `--frame-sharpness P` gives each frame one weight for the whole picture,
@@ -154,6 +154,32 @@ home between its positions weighs all positions alike.
 
 `--static-scene` is a second name for `--no-robustness`: no motion rejection,
 for sequences from a tripod.
+
+`--kernel dense` merges with one round kernel, half an output pixel wide
+(0.25 sites at `--scale 2`), instead of the adaptive kernel, which is up to
+three times wider away from clear edges. It is used only where the frames'
+samples fill the output grid: the green samples under the narrow kernel must
+sum to a weight of 1 (0.5 to 1 is a gradual change; one sample per output pixel
+gives about 1.5), and 98% of the surrounding 6x6 sites must pass (95% to 98% is
+a gradual change). Everything else keeps the adaptive kernel, so one frame
+alone always does. Red and blue pass the same test on their own samples, and
+together: the 20 X-Trans positions fill the grid in every color, the 16
+positions of the 31-frame sequence only in green. The option implies
+`--prior fixed` and refuses `--prior scaled`: against a prior that grows with
+the frame count, a narrow kernel makes the merge softer (6.7% lower MTF50 in a
+test with real frames), not sharper. Random noise rises, because fewer samples
+are averaged. It is meant for `--scale 2`; at 1.5 its 0.33 sites are wider than
+the adaptive kernel across a clear edge (0.19).
+
+`--sharpen AMOUNT` (0 to 2) adds `AMOUNT` times the difference between the
+merged picture and a 3-tap blur of it as the last step, on linear data, limited
+at 0. The blur has the width of the merge kernel at its narrowest (0.19 sites,
+or half an output pixel with `--kernel dense`). This raises contrast, overshoot
+and noise and adds no detail. `measure` sharpens the merge and the reference
+alone through the same merge ("single-frame-merge") alike, also when the latter
+falls back from the dense to the adaptive kernel. The Markesteijn and simple
+demosaics stay unsharpened, so a sharpened merge that measures better than
+Markesteijn is not evidence of more detail; compare those with `--sharpen 0`.
 
 ## Measured results
 

@@ -10,8 +10,8 @@ use fujimod_multishot::fit::Affine;
 use fujimod_multishot::local::{LocalParams, residual_fields};
 use fujimod_multishot::measure::{crop, edge_raggedness, luma, patch_noise, slanted_edge};
 use fujimod_multishot::merge::{
-    ColorMerge, HomeWeight, ImageSink, MergeReport, OutputGrid, PriorScaling, Region,
-    ResolutionParams, SharpnessParams, StripSink, Tee, merge_resolution,
+    ColorMerge, HomeWeight, ImageSink, KernelMode, MAX_SHARPEN, MergeReport, OutputGrid,
+    PriorScaling, Region, ResolutionParams, SharpnessParams, StripSink, Tee, merge_resolution,
 };
 use fujimod_multishot::pixelshift::{ShiftPlan, predicted_alignment, report as shift_report};
 use fujimod_multishot::plane::read_block_planes;
@@ -48,6 +48,10 @@ options:
                        or fixed
   --home-weight W      weight of the frames at the reference position (default 1); auto:
                        one over their number
+  --kernel MODE        adaptive (default), or dense: one narrow kernel where the samples of a
+                       shift sequence fill the output grid (implies --prior fixed)
+  --sharpen AMOUNT     sharpen the result against the kernel's own blur, 0 to 2
+                       (default 0: off)
   --local              add per-tile residual shifts to each frame's global alignment
   --local-tile N       residual alignment tile size in sites (default 96)
   --reference N        reference frame index (default: the shortest exposure of a
@@ -383,6 +387,12 @@ fn get_alignment(
 
 fn resolution_params(args: &Args) -> Result<ResolutionParams, String> {
     let d = ResolutionParams::default();
+    let kernel = match args.opts.get("kernel").map(String::as_str) {
+        None => d.kernel,
+        Some("adaptive") => KernelMode::Adaptive,
+        Some("dense") => KernelMode::Dense,
+        Some(v) => return Err(format!("--kernel: unknown mode {v:?}")),
+    };
     Ok(ResolutionParams {
         scale: args.num("scale", d.scale)?,
         sigma: args.num("sigma", d.sigma)?,
@@ -424,7 +434,11 @@ fn resolution_params(args: &Args) -> Result<ResolutionParams, String> {
             p => return Err(format!("--frame-sharpness: expected 0 or more, got {p}")),
         },
         prior: match args.opts.get("prior").map(String::as_str) {
+            None if kernel == KernelMode::Dense => PriorScaling::Fixed,
             None => d.prior,
+            Some("scaled") if kernel == KernelMode::Dense => {
+                return Err("--kernel dense needs --prior fixed (its default)".into());
+            }
             Some("scaled") => PriorScaling::Scaled,
             Some("fixed") => PriorScaling::Fixed,
             Some(v) => return Err(format!("--prior: unknown mode {v:?}")),
@@ -440,6 +454,15 @@ fn resolution_params(args: &Args) -> Result<ResolutionParams, String> {
                     ));
                 }
             },
+        },
+        kernel,
+        sharpen: match args.num("sharpen", d.sharpen)? {
+            a if (0.0..=MAX_SHARPEN).contains(&a) => a,
+            a => {
+                return Err(format!(
+                    "--sharpen: expected 0 to {MAX_SHARPEN}, got {a}; more only adds halos and noise"
+                ));
+            }
         },
         region: args.region("region")?,
         ..d
@@ -1250,7 +1273,9 @@ mod tests {
             serde_json::to_value(ResolutionParams::default()).unwrap()
         );
         assert_eq!(
-            json("merge --frame-sharpness 0 --prior scaled --home-weight 1 a.raf"),
+            json(
+                "merge --frame-sharpness 0 --prior scaled --home-weight 1 --kernel adaptive --sharpen 0 a.raf"
+            ),
             json("measure a.raf")
         );
         let p =
@@ -1260,7 +1285,15 @@ mod tests {
         assert_eq!(p.home_weight, HomeWeight::Auto);
         let p = params("merge --home-weight 0.0625 a.raf").unwrap();
         assert_eq!(p.home_weight, HomeWeight::Weight(0.0625));
+        let p = params("measure --kernel dense --sharpen 2 a.raf").unwrap();
+        assert_eq!((p.kernel, p.sharpen), (KernelMode::Dense, 2.0));
+        assert_eq!(p.prior, PriorScaling::Fixed);
         for bad in [
+            "--kernel wide",
+            "--kernel dense --prior scaled",
+            "--sharpen -1",
+            "--sharpen 2.1",
+            "--sharpen nan",
             "--frame-sharpness -1",
             "--prior none",
             "--home-weight 0",

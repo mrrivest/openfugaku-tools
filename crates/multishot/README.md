@@ -130,6 +130,31 @@ plus the clipped fraction of a bright region. `align-jpeg` registers camera JPEG
 the same matcher, fit and refinement when no RAW exists. `synth` writes
 uncompressed RAFs of the synthetic chart for end-to-end checks.
 
+Four options of `merge`, `measure` and `measure-hdr` are meant for pixel-shift
+sequences. All are off by default; the merge is then unchanged.
+
+`--frame-sharpness P` gives each frame one weight for the whole picture,
+`(E_frame / E_reference) ^ P` limited to 0.1 to 1, where `E` is the block-luma
+Laplacian energy summed over the reference's detailed blocks. Frames softer
+than the reference (focus drift) count less, but none drops out completely,
+so every shift position stays. `report.json` lists the weights as
+`frame_sharpness_weight`. Unlike `--sharpness`, which compares block by block,
+the weight does not depend on the merged region.
+
+`--prior fixed` counts the weak prior from the reference's block means once.
+The default, `--prior scaled`, multiplies it by the sum of the frame weights
+(the number of frames), which keeps its share, and its blur, the same however
+many frames are merged. Where no sample lies within the kernel, the prior
+fills in either way.
+
+`--home-weight W` sets the weight of the frames at the reference position
+(shift at the picture center under 0.2 sites on both axes, the reference
+included). `auto` is one over their number, so that a sequence that returns
+home between its positions weighs all positions alike.
+
+`--static-scene` is a second name for `--no-robustness`: no motion rejection,
+for sequences from a tripod.
+
 ## Measured results
 
 ### Synthetic bursts (`tests/synthetic.rs`, `cargo test --release`)

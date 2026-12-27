@@ -10,8 +10,8 @@ use fujimod_multishot::fit::Affine;
 use fujimod_multishot::local::{LocalParams, residual_fields};
 use fujimod_multishot::measure::{crop, edge_raggedness, luma, patch_noise, slanted_edge};
 use fujimod_multishot::merge::{
-    ColorMerge, ImageSink, MergeReport, OutputGrid, Region, ResolutionParams, SharpnessParams,
-    StripSink, Tee, merge_resolution,
+    ColorMerge, HomeWeight, ImageSink, MergeReport, OutputGrid, PriorScaling, Region,
+    ResolutionParams, SharpnessParams, StripSink, Tee, merge_resolution,
 };
 use fujimod_multishot::pixelshift::{ShiftPlan, predicted_alignment, report as shift_report};
 use fujimod_multishot::plane::read_block_planes;
@@ -42,6 +42,12 @@ options:
   --bracket            merge an exposure bracket (HDR): scale frames by exposure, weight by noise
   --sharpness P        weight frames by local sharpness relative to the reference, power P
   --sharpness-radius N sharpness averaging radius in 3x3 blocks (default 4)
+  --frame-sharpness P  weight whole frames by their sharpness relative to the reference,
+                       power P (default 0: off)
+  --prior MODE         weight of the reference prior: scaled with the frame count (default)
+                       or fixed
+  --home-weight W      weight of the frames at the reference position (default 1); auto:
+                       one over their number
   --local              add per-tile residual shifts to each frame's global alignment
   --local-tile N       residual alignment tile size in sites (default 96)
   --reference N        reference frame index (default: the shortest exposure of a
@@ -52,6 +58,7 @@ options:
   --strip-rows N       output rows per strip (default 48)
   --frames N           use only the first N frames
   --no-robustness      merge without motion rejection
+  --static-scene       the same as --no-robustness
   --preview-factor N   preview downscale (default 4)";
 
 struct Args {
@@ -61,15 +68,14 @@ struct Args {
     flags: std::collections::HashSet<String>,
 }
 
-fn parse_args() -> Result<Args, String> {
-    let mut it = std::env::args().skip(1);
+fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let command = it.next().ok_or(USAGE)?;
     let mut files = Vec::new();
     let mut opts = std::collections::HashMap::new();
     let mut flags = std::collections::HashSet::new();
     while let Some(a) = it.next() {
         if let Some(name) = a.strip_prefix("--") {
-            if name == "no-robustness" || name == "local" || name == "bracket" {
+            if matches!(name, "no-robustness" | "static-scene" | "local" | "bracket") {
                 flags.insert(name.to_string());
             } else {
                 let v = it.next().ok_or(format!("--{name} needs a value"))?;
@@ -382,7 +388,7 @@ fn resolution_params(args: &Args) -> Result<ResolutionParams, String> {
         sigma: args.num("sigma", d.sigma)?,
         radius: args.num("radius", d.radius)?,
         strip_rows: args.num("strip-rows", d.strip_rows)?,
-        robustness: if args.flags.contains("no-robustness") {
+        robustness: if args.flags.contains("no-robustness") || args.flags.contains("static-scene") {
             None
         } else {
             d.robustness.clone()
@@ -412,6 +418,28 @@ fn resolution_params(args: &Args) -> Result<ResolutionParams, String> {
                     radius: args.num("sharpness-radius", d.radius)?,
                 })
             }
+        },
+        frame_sharpness: match args.num("frame-sharpness", d.frame_sharpness)? {
+            p if p.is_finite() && p >= 0.0 => p,
+            p => return Err(format!("--frame-sharpness: expected 0 or more, got {p}")),
+        },
+        prior: match args.opts.get("prior").map(String::as_str) {
+            None => d.prior,
+            Some("scaled") => PriorScaling::Scaled,
+            Some("fixed") => PriorScaling::Fixed,
+            Some(v) => return Err(format!("--prior: unknown mode {v:?}")),
+        },
+        home_weight: match args.opts.get("home-weight").map(String::as_str) {
+            None => d.home_weight,
+            Some("auto") => HomeWeight::Auto,
+            Some(v) => match v.parse::<f32>() {
+                Ok(w) if w.is_finite() && w > 0.0 => HomeWeight::Weight(w),
+                _ => {
+                    return Err(format!(
+                        "--home-weight: expected a number above 0 or auto, got {v:?}"
+                    ));
+                }
+            },
         },
         region: args.region("region")?,
         ..d
@@ -1160,29 +1188,85 @@ fn pixelshift_cmd(args: &Args) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let result = parse_args().and_then(|args| match args.command.as_str() {
-        "info" => info(&args),
-        "look" => look(&args),
-        "align" => {
-            let out = args.out()?;
-            let rafs = open_all(&args.files, None)?;
-            let frames: Vec<&dyn FrameSource> =
-                rafs.iter().map(|r| r as &dyn FrameSource).collect();
-            get_alignment(&args, &frames, &out, None).map(|_| ())
-        }
-        "align-jpeg" => align_jpeg(&args),
-        "merge" => merge_cmd(&args),
-        "synth" => synth(&args),
-        "measure" => measure_cmd(&args),
-        "measure-hdr" => measure_hdr_cmd(&args),
-        "pixelshift" => pixelshift_cmd(&args),
-        _ => Err(USAGE.into()),
-    });
+    let result =
+        parse_args(std::env::args().skip(1)).and_then(|args| match args.command.as_str() {
+            "info" => info(&args),
+            "look" => look(&args),
+            "align" => {
+                let out = args.out()?;
+                let rafs = open_all(&args.files, None)?;
+                let frames: Vec<&dyn FrameSource> =
+                    rafs.iter().map(|r| r as &dyn FrameSource).collect();
+                get_alignment(&args, &frames, &out, None).map(|_| ())
+            }
+            "align-jpeg" => align_jpeg(&args),
+            "merge" => merge_cmd(&args),
+            "synth" => synth(&args),
+            "measure" => measure_cmd(&args),
+            "measure-hdr" => measure_hdr_cmd(&args),
+            "pixelshift" => pixelshift_cmd(&args),
+            _ => Err(USAGE.into()),
+        });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params(line: &str) -> Result<ResolutionParams, String> {
+        resolution_params(&parse_args(line.split_whitespace().map(String::from))?)
+    }
+
+    fn json(line: &str) -> serde_json::Value {
+        serde_json::to_value(params(line).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn static_scene_is_no_robustness() {
+        assert!(params("merge a.raf").unwrap().robustness.is_some());
+        assert!(
+            params("merge --static-scene a.raf")
+                .unwrap()
+                .robustness
+                .is_none()
+        );
+        assert_eq!(
+            json("merge --static-scene a.raf"),
+            json("merge --no-robustness a.raf")
+        );
+    }
+
+    #[test]
+    fn merge_options_are_parsed() {
+        assert_eq!(
+            json("merge a.raf"),
+            serde_json::to_value(ResolutionParams::default()).unwrap()
+        );
+        assert_eq!(
+            json("merge --frame-sharpness 0 --prior scaled --home-weight 1 a.raf"),
+            json("measure a.raf")
+        );
+        let p =
+            params("measure --frame-sharpness 4 --prior fixed --home-weight auto a.raf").unwrap();
+        assert_eq!(p.frame_sharpness, 4.0);
+        assert_eq!(p.prior, PriorScaling::Fixed);
+        assert_eq!(p.home_weight, HomeWeight::Auto);
+        let p = params("merge --home-weight 0.0625 a.raf").unwrap();
+        assert_eq!(p.home_weight, HomeWeight::Weight(0.0625));
+        for bad in [
+            "--frame-sharpness -1",
+            "--prior none",
+            "--home-weight 0",
+            "--home-weight nan",
+        ] {
+            assert!(params(&format!("merge {bad} a.raf")).is_err(), "{bad}");
         }
     }
 }

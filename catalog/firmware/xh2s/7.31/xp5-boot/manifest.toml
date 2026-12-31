@@ -1,9 +1,10 @@
 # X-H2S 7.31: the X-H2S 7.30 board with this update's streams. Code addresses cited below are
-# 7.30's; both releases share the setup stage, the reset stage, the loader (0x40000..0x5e340) and
-# the section table, so the pre-handoff code is the same. The handoff registers are too, except
-# x20: the loader reads it from the executable stream's header (+0x18), and 7.31's entry is
-# 0x18017fc, not 7.30's 0x18017f4. Measurements cited below were made with 7.30, in the emulator
-# or on a camera, not with 7.31.
+# 7.30's, except in the comments on the high DRAM apertures and on [imaging_ram], which cite
+# 7.31's own image. Both releases share the setup stage, the reset stage, the loader
+# (0x40000..0x5e340) and the section table, so the pre-handoff code is the same. The handoff
+# registers are too, except x20: the loader reads it from the executable stream's header (+0x18),
+# and 7.31's entry is 0x18017fc, not 7.30's 0x18017f4. Measurements cited below were made with
+# 7.30, in the emulator or on a camera, not with 7.31.
 #
 # Cold OS boot: EL3 -> EL1t handoff at 0x5847c, after stock 0x58420..0x58478.
 # The X-H2S loader entry, stacks and hand-off are instruction for instruction the X-T5's
@@ -29,12 +30,13 @@ dram = true
 # remapped by 0x16cd050 from the base and size at 0x1c11b90). Movie recording keeps its buffers
 # there: the H.264 stream starts at 0x100001000, and the recorder's SD DMA reaches the high
 # apertures through the address-high words. Installed capacity is unmeasured; the apertures are
-# the firmware's. The first 16 KiB granule at 0x80000000 and at 0x180000000 stays with the body's
-# bus-drain read; at 0x100000000 the stream's own page follows the drain port, so the whole
-# aperture is RAM and that bus drain is not built.
+# the firmware's. The first 16 KiB granule at 0x180000000 stays with the body's bus-drain read. At
+# 0x80000000 and 0x100000000 the firmware's buffers start 0x1000 past the drain port (the
+# subject-detection work buffer 0x80001000+0x13ff000 of 0x31380c8, and the stream), so each whole
+# aperture is RAM, the drain helper (0x17f179c) reads RAM there, and those bus drains are not built.
 [[ram]]
-base = 0x80004000
-size = 0x6fffc000
+base = 0x80000000
+size = 0x70000000
 dram = true
 
 [[ram]]
@@ -69,6 +71,17 @@ size = 0x1a0000
 [[ram]]
 base = 0xff800000
 size = 0x40000
+
+# Memory only the imaging blocks reach, at the addresses the firmware gives them. Its buffer
+# records at 0x371a5d8 and 0x371a608 hold still picture buffers 0xf777c000+0x3435000 and
+# 0xfbbbe000+0x3435000; the first runs through the flash window and the companion SRAM. The RAW
+# save (0x30f97ac) treats 0xf0000000..0xffffffff apart: it copies such a buffer through the image
+# transform before it saves it. What the hardware has at these addresses is not proven, only a
+# read on a camera could show it; this models what the records and that detour require, nothing
+# more. Every other bus master and the processors keep the flash copy, the SRAM and the holes.
+[imaging_ram]
+base = 0xf0000000
+size = 0x10000000
 
 # Cold component descriptor table. Header +0 points to the rows at 0x13e0050 and +8 to
 # the lazy-image descriptor at 0x13e02f8; rows give kernel 0x40000/0x1e340 (flash
